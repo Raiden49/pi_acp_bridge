@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { RequestError, type Agent, type AgentSideConnection, type SessionNotification } from "@agentclientprotocol/sdk";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { guardInitialization } from "../src/protocol-guard.js";
@@ -81,4 +81,46 @@ test("unknown session errors, idempotent close/delete and close-time cancellatio
   assert.ok(updates.some(({ update }) => update.sessionUpdate === "tool_call_update" && update.status === "failed"));
   assert.deepEqual(await methods.closeSession!({ sessionId: created.sessionId }), {});
   await assert.rejects(prompt({ sessionId: created.sessionId, prompt: [] }), errorCode(-32002));
+});
+
+test("fork stays in custom sessionDir and close settles credential writes", async t => {
+  await mkdir(".scratch", { recursive: true });
+  const root = await mkdtemp(resolve(".scratch/acp-pi18-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const customSessions = join(root, "custom-sessions");
+  const workspace = join(root, "workspace");
+  await Promise.all([mkdir(customSessions), mkdir(workspace)]);
+  const sourceFile = join(customSessions, "2026-01-01T00-00-00-000Z_src-1.jsonl");
+  await writeFile(sourceFile, [
+    { type: "session", version: 3, id: "src-1", cwd: workspace, timestamp: "2026-01-01T00:00:00Z" },
+    { type: "message", id: "m1", parentId: null, timestamp: "2026-01-01T00:00:01Z", message: { role: "user", content: "hello", timestamp: 1 } },
+  ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+  let forkedFile: string | undefined;
+  let settledCredentials = false;
+  const client = { async sessionUpdate() {} } as unknown as AgentSideConnection;
+  const lifecycle = createSessionLifecycle({
+    client, trace() {}, artifactDir: root,
+    sessionIndexPath: join(root, "index.json"),
+    sessionDir: customSessions,
+    async createSession(_cwd, file) {
+      forkedFile = file;
+      return {
+        sessionFile: file,
+        subscribe() { return () => {}; },
+        getContextUsage() { return undefined; },
+        async abort() {},
+        dispose() {},
+        modelRuntime: {
+          getAvailableSnapshot() { return []; },
+          async settleCredentialWrites() { settledCredentials = true; },
+        },
+      } as unknown as BridgeSession;
+    },
+  });
+  t.after(() => lifecycle.shutdown());
+  const forked = await lifecycle.methods.unstable_forkSession!({ sessionId: "src-1", cwd: workspace });
+  assert.ok(forkedFile);
+  assert.equal(dirname(forkedFile), customSessions);
+  assert.deepEqual(await lifecycle.methods.closeSession!({ sessionId: forked.sessionId }), {});
+  assert.equal(settledCredentials, true);
 });

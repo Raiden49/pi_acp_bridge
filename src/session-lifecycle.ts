@@ -116,7 +116,12 @@ export function createSessionLifecycle({
       try {
         entry.session.dispose();
       } finally {
-        entry.lease?.release();
+        try {
+          // Wait for any in-flight OAuth token refresh write before exiting or releasing the session.
+          await entry.session.modelRuntime?.settleCredentialWrites?.();
+        } finally {
+          entry.lease?.release();
+        }
       }
     }
   }
@@ -269,7 +274,8 @@ export function createSessionLifecycle({
           throw sessionNotFound(params.sessionId);
         }
         // Open a separate manager: the runtime fork API replaces the source.
-        const snapshot = SessionManager.open(record.sessionFile);
+        // Pi 1.8 defaults open() without sessionDir to cwd's default directory; keep forks alongside the source.
+        const snapshot = SessionManager.open(record.sessionFile, sessionDir ?? dirname(record.sessionFile));
         const leaf = snapshot.getLeafId();
         if (!leaf || !snapshot.getBranch().some(item => item.type === "message" && ["user", "assistant"].includes(item.message.role))) {
           throw RequestError.invalidParams("Cannot fork a session without conversation history");

@@ -1,5 +1,5 @@
 import { stat } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { createAgentSessionServices, createAgentSessionFromServices, getAgentDir, SessionManager, SettingsManager, type AgentSession } from "@earendil-works/pi-coding-agent";
 import { RequestError, type McpServer } from "@agentclientprotocol/sdk";
 import { bridgeBuiltinExtensions } from "./client-mcp.js";
@@ -36,6 +36,13 @@ export function availableCommands(session: BridgeSession) {
   return [...commands.values()];
 }
 
+export function formatStartupDiagnostics(diagnostics: ReadonlyArray<{ type: string; message: string }>): string[] {
+  return diagnostics.map(({ type, message }) => `${type}: ${message.startsWith("models.json error:")
+    // Pi 1.7+ forwards models.json parse/schema errors here; never expose raw config contents.
+    ? "Invalid Pi model configuration; check models.json (details omitted to avoid exposing configuration contents)"
+    : message}`);
+}
+
 export async function createWorkspaceSession(cwd: string, sessionFile?: string, mcpServers: McpServer[] = [], sessionId?: string, fileSystem?: ClientFileSystem, approval?: ApprovalGate): Promise<BridgeSession> {
   if (!isAbsolute(cwd) || !(await stat(cwd).catch(() => undefined))?.isDirectory()) {
     throw RequestError.invalidParams("cwd must be an existing absolute directory");
@@ -43,7 +50,8 @@ export async function createWorkspaceSession(cwd: string, sessionFile?: string, 
   let sessionManager: SessionManager;
   if (sessionFile) {
     if (!(await stat(sessionFile)).isFile()) throw RequestError.invalidParams("Session file is missing");
-    sessionManager = SessionManager.open(sessionFile);
+    // Pi 1.8 defaults open() without sessionDir to cwd's default directory; keep custom folders attached.
+    sessionManager = SessionManager.open(sessionFile, dirname(sessionFile));
     if (sessionManager.getCwd() !== resolve(cwd)) throw RequestError.invalidParams("Session workspace mismatch");
   } else {
     // Keep setup-only sessions off disk, as Pi does. Pending ACP IDs live in the index.
@@ -57,7 +65,7 @@ export async function createWorkspaceSession(cwd: string, sessionFile?: string, 
   } });
   const { session, modelFallbackMessage } = await createAgentSessionFromServices({ services, sessionManager });
   const bridge: BridgeSession = session;
-  const diagnostics = services.diagnostics.map(({ type, message }) => `${type}: ${message}`);
+  const diagnostics = formatStartupDiagnostics(services.diagnostics);
   bridge.bridgeDiagnostics = { agentDir, startupNotices: [...diagnostics, ...(modelFallbackMessage ? [modelFallbackMessage] : [])] };
   try {
     // Preserve a successfully restored selection, not an SDK fallback that ignored scope.
@@ -74,6 +82,7 @@ export async function createWorkspaceSession(cwd: string, sessionFile?: string, 
     return bridge;
   } catch (error) {
     session.dispose();
+    await session.modelRuntime?.settleCredentialWrites?.().catch(() => {});
     throw error;
   }
 }

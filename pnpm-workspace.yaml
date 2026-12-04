@@ -1,3 +1,13 @@
+# Allow freshly published Pi 1.8.0 packages through pnpm's release-age gate; remove once matured.
+minimumReleaseAgeExclude:
+  - '@earendil-works/pi-agent-core@1.8.0'
+  - '@earendil-works/pi-ai@1.8.0'
+  - '@earendil-works/pi-codemode@1.8.0'
+  - '@earendil-works/pi-coding-agent@1.8.0'
+  - '@earendil-works/pi-mcp@1.8.0'
+  - '@earendil-works/pi-schema@1.8.0'
+  - '@earendil-works/pi-telemetry@1.8.0'
+  - '@earendil-works/pi-tui@1.8.0'
 # Dependency lifecycle scripts are intentionally never executed (see update.sh).
 # Without this, pnpm >= 11 fails the install with ERR_PNPM_IGNORED_BUILDS.
 strictDepBuilds: false

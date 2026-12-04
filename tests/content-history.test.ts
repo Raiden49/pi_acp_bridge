@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { RequestError } from "@agentclientprotocol/sdk";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { ClientFileSystem } from "../src/client-filesystem.js";
 import { decodePrompt } from "../src/content.js";
 import { replayHistory } from "../src/history.js";
 import { isLiveConfiguration, setLegacyMode, setSessionOption } from "../src/session-options.js";
-import type { BridgeSession } from "../src/sessions.js";
+import { formatStartupDiagnostics, type BridgeSession } from "../src/sessions.js";
 
 test("all resource links remain references, including remote and missing local images", () => {
   const result = decodePrompt([
@@ -71,4 +73,41 @@ test("history replay retains user, tool and direct shell conversation entries", 
   assert.ok(updates[2].sessionUpdate === "tool_call_update" && updates[2].status === "completed");
   assert.ok(updates[0].sessionUpdate === "user_message_chunk");
   assert.deepEqual(updates[0].content, { type: "text", text: "Run the check" });
+});
+
+test("startup diagnostics redact raw models.json errors while preserving other notices", () => {
+  const notices = formatStartupDiagnostics([
+    { type: "warning", message: 'models.json error: Failed to parse models.json: Unexpected token "sk-secret-123"' },
+    { type: "error", message: 'Extension "/tmp/ext.ts" error: boom' },
+  ]);
+  assert.equal(notices.length, 2);
+  assert.doesNotMatch(notices[0], /sk-secret-123/);
+  assert.match(notices[0], /^warning: Invalid Pi model configuration/);
+  assert.equal(notices[1], 'error: Extension "/tmp/ext.ts" error: boom');
+});
+
+test("editor filesystem streams non-delegated local reads without invoking the editor", async t => {
+  await mkdir(".scratch", { recursive: true });
+  const root = await mkdtemp(resolve(".scratch/acp-fs-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const outside = join(root, "outside.txt");
+  await writeFile(outside, "line1\nline2\nline3\n");
+  let editorCalled = false;
+  const files = new ClientFileSystem(join(root, "workspace"), join(root, "profile"), {
+    async readTextFile() { editorCalled = true; return { content: "" }; },
+    async writeTextFile() { return {}; },
+  }, { readTextFile: true, writeTextFile: true });
+  files.bindSession("session");
+  let read!: ToolDefinition;
+  const extension = files.extensions()[0];
+  const factory = typeof extension === "function" ? extension : extension.factory;
+  await factory({
+    registerTool(tool: ToolDefinition) { if (tool.name === "read") read = tool; },
+    getSettings() { return {}; },
+  } as unknown as ExtensionAPI);
+  const result = await read.execute("read", { path: outside, offset: 2, limit: 1 }, undefined, undefined,
+    { cwd: join(root, "workspace") } as Parameters<ToolDefinition["execute"]>[4]);
+  assert.equal(editorCalled, false);
+  assert.equal(result.content[0].type, "text");
+  assert.match(result.content[0].text, /line2/);
 });

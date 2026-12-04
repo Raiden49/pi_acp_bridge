@@ -76,7 +76,7 @@ const agent = {
     },
   },
 };
-registry.agents = registry.agents.filter((entry) => ![agent.id, 'pi-acp-bridge-agy-local'].includes(entry.id));
+registry.agents = registry.agents.filter((entry) => entry.id !== agent.id);
 registry.agents.push(agent);
 const path = join(output, 'registry.json');
 writeFileSync(path, JSON.stringify(registry, null, 2) + '\n');

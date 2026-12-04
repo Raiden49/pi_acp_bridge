@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { isAbsolute, relative, sep } from "node:path";
 import type { AgentSideConnection, FileSystemCapabilities } from "@agentclientprotocol/sdk";
 import { createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition, detectSupportedImageMimeTypeFromFile,
@@ -72,6 +72,20 @@ export class ClientFileSystem {
       },
     };
   }
+  private async *readStream(path: string): AsyncIterable<Uint8Array> {
+    if (this.delegated(path)) {
+      yield Buffer.from(await this.readText(path));
+      return;
+    }
+    const handle = await open(path, "r");
+    try {
+      const stats = await handle.stat();
+      const end = stats.isFile() && stats.size > 0 ? stats.size - 1 : undefined;
+      yield* handle.createReadStream({ end, autoClose: false });
+    } finally {
+      await handle.close();
+    }
+  }
   extensions(): InlineExtension[] {
     if (!this.enabled) return [];
     return [{ name: "ide-filesystem", hidden: true, replaceable: true, factory: pi => {
@@ -80,6 +94,7 @@ export class ClientFileSystem {
         detectImageMimeType: path => this.imageMime(path),
         readFile: async path => this.delegated(path) && !await this.imageMime(path)
           ? Buffer.from(await this.readText(path)) : readFile(path),
+        createReadStream: path => this.readStream(path),
       };
       pi.registerTool({ ...createReadToolDefinition(this.cwd), defaultActive: false,
         execute: (id, args, signal, onUpdate, ctx) => createReadToolDefinition(this.cwd,
