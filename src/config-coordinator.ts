@@ -3,7 +3,7 @@ import { sessionConfiguration } from "./models.js";
 import { isLiveConfiguration, setLegacyMode, setSessionOption } from "./session-options.js";
 import { sessionBusy, bridgeError } from "./errors.js";
 import type { BridgeSession } from "./sessions.js";
-import type { ManagedSession, SessionHost } from "./managed-session.js";
+import { currentTurn, type ManagedSession, type SessionHost } from "./managed-session.js";
 
 export function createConfigCoordinator({
   sessions, deleting, forking, getSession, isClosed, sendUpdate, trace, indexSession,
@@ -31,8 +31,9 @@ export function createConfigCoordinator({
     const state = configuration ?? await sessionConfiguration(session);
     const { configOptions, modes, warning } = state;
     const entry = sessions.get(sessionId);
-    if (!isClosed() && entry?.session === session && (!entry.active?.cancelled || settled)) {
-      if (!entry.active?.cancelled) await warnConfiguration(sessionId, entry, warning);
+    const cancelled = Boolean(entry && currentTurn(entry)?.cancelled);
+    if (!isClosed() && entry?.session === session && (!cancelled || settled)) {
+      if (!cancelled) await warnConfiguration(sessionId, entry, warning);
       if (modes) await sendUpdate({ sessionId, update: {
         sessionUpdate: "current_mode_update", currentModeId: modes.currentModeId,
       } });
@@ -72,7 +73,8 @@ export function createConfigCoordinator({
         if (isClosed() || sessions.get(sessionId) !== entry || deleting.has(sessionId) || forking.has(sessionId)) {
           throw sessionBusy("Session is closing or unavailable");
         }
-        if (entry.active && (!live || entry.active.command || entry.active.cancelled)) {
+        const turn = currentTurn(entry);
+        if ((turn && (!live || turn.command || turn.cancelled)) || (!turn && entry.session.isIdle === false && !live)) {
           throw sessionBusy("Session is busy");
         }
         report("applying");

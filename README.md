@@ -80,4 +80,5 @@ Restart the agent afterward. `/reload` refreshes Pi configuration, not bridge co
 
 - `/session` shows session information; `/doctor` helps diagnose configuration issues.
 - Use trusted workspaces and extensions only. Tools execute locally without an OS sandbox.
-- Do not open the same history for writing in Pi CLI and the bridge simultaneously. `session/delete` permanently deletes that history.
+- Do not open the same history for writing in Pi CLI and the bridge simultaneously. `session/delete` permanently deletes that history (and any sibling timestamped child-session directory created by `pi-subagents`).
+- When `pi-subagents` is installed: child sessions run directly on local disk and do not inherit IDE editor filesystem delegation, session tool policy (`ask`/`plan`), or IDE-supplied MCP servers. Running `dist/` without `node_modules/` requires a matching Pi install under `<agentDir>/install/releases/<version>/` or `PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT`.

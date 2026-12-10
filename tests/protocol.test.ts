@@ -60,7 +60,7 @@ test("unknown session errors, idempotent close/delete and close-time cancellatio
     async createSession() { return session; } });
   t.after(() => lifecycle.shutdown());
   const { methods, host, configuration, index } = lifecycle;
-  const prompt = createTurnRunner({ ...host, configuration, index, artifactDir: root });
+  const prompt = createTurnRunner({ ...host, configuration });
   await assert.rejects(async () => methods.loadSession!({ sessionId: "missing", cwd: root, mcpServers: [] }), (error: unknown) =>
     errorCode(-32002)(error) && ((error as RequestError).data as { sessionId?: string })?.sessionId === "missing");
   await assert.rejects(configuration.setSessionConfigOption({ sessionId: "missing", configId: "model", value: "none" }), errorCode(-32002));

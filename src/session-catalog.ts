@@ -4,7 +4,7 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { RequestError, type ListSessionsResponse, type SessionInfo } from "@agentclientprotocol/sdk";
 import { SessionIndex, type SessionRecord } from "./session-index.js";
-import { readSessionHeader, readSessionMetadata, type SessionMetadata } from "./session-metadata.js";
+import { readSessionHeader, readSessionMetadata, TIMESTAMPED_SESSION_FILE, type SessionMetadata } from "./session-metadata.js";
 
 const PAGE_SIZE = 50;
 const SNAPSHOT_TTL_MS = 5 * 60_000;
@@ -161,7 +161,7 @@ export class SessionCatalog {
     const paths = await this.files(cwd);
     const candidates = paths.filter(path => path.endsWith(`_${id}.jsonl`) || path.endsWith(`/${id}.jsonl`) || this.metadata.get(path)?.info?.id === id);
     const exact = new Set(candidates);
-    const imported = paths.filter(path => !exact.has(path) && !/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_.+\.jsonl$/.test(basename(path)));
+    const imported = paths.filter(path => !exact.has(path) && !TIMESTAMPED_SESSION_FILE.test(basename(path)));
     for (const path of [...candidates, ...imported]) {
       try {
         if (!exact.has(path) && (await readSessionHeader(path))?.id !== id) continue;

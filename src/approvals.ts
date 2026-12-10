@@ -8,7 +8,7 @@ export function isApprovalMode(value: unknown): value is ApprovalMode {
   return value === "direct" || value === "ask" || value === "plan";
 }
 const entryType = "pi-acp-bridge/approval-v1";
-const readOnly = new Set(["read", "grep", "find", "ls", "codemode", "tool_search"]);
+const readOnly = new Set(["read", "grep", "find", "ls", "codemode", "tool_search", "subagents_enable", "bg_wait"]);
 
 // This is an execution policy for Pi's tool pipeline, not an OS sandbox.
 export class ApprovalGate {
@@ -17,7 +17,9 @@ export class ApprovalGate {
   private sessionId = "";
   private manager?: SessionManager;
   private turn?: AbortController;
+  private pending = new Set<AbortController>();
   private beforePermission?: (toolCallId: string) => Promise<void>;
+  private isOutOfTurn?: (toolCallId: string) => boolean;
 
   constructor(private readonly connection: Pick<AgentSideConnection, "request">) {}
 
@@ -49,19 +51,31 @@ export class ApprovalGate {
       options: [{ value: "direct", name: "Direct execution" }, { value: "ask", name: "Ask before changes" }, { value: "plan", name: "Plan (read-only tools)" }] };
   }
 
-  beginTurn(beforePermission: (toolCallId: string) => Promise<void>) {
-    this.turn = new AbortController();
+  setToolHooks(
+    beforePermission?: (toolCallId: string) => Promise<void>,
+    isOutOfTurn?: (toolCallId: string) => boolean,
+  ) {
     this.beforePermission = beforePermission;
+    this.isOutOfTurn = isOutOfTurn;
   }
 
-  cancelTurn() {
+  beginTurn(): AbortController {
+    const turn = new AbortController();
+    this.turn = turn;
+    return turn;
+  }
+
+  cancelTurn(token?: AbortController) {
+    (token ?? this.turn)?.abort();
+  }
+
+  cancelAll() {
     this.turn?.abort();
+    for (const controller of [...this.pending]) controller.abort();
   }
 
-  finishTurn() {
-    this.cancelTurn();
-    this.turn = undefined;
-    this.beforePermission = undefined;
+  finishTurn(token?: AbortController) {
+    if (!token || this.turn === token) this.turn = undefined;
   }
 
   extensions(): InlineExtension[] {
@@ -85,16 +99,19 @@ export class ApprovalGate {
   }
 
   private async check(event: ToolCallEvent, readOnly: boolean, sdkSignal?: AbortSignal) {
-    const signals = [this.turn?.signal, sdkSignal].filter((signal): signal is AbortSignal => !!signal);
-    const signal = signals.length ? AbortSignal.any(signals) : undefined;
+    const requestAbort = new AbortController();
+    const outOfTurn = this.isOutOfTurn?.(event.toolCallId) ?? false;
+    const signals = [outOfTurn ? undefined : this.turn?.signal, sdkSignal, requestAbort.signal].filter((signal): signal is AbortSignal => !!signal);
+    const signal = AbortSignal.any(signals);
     const blocked = (reason: string) => ({ block: true as const, reason });
-    if (signal?.aborted) return blocked("Tool execution cancelled");
+    if (signal.aborted) return blocked("Tool execution cancelled");
     if (this.mode === "direct" || readOnly) return;
     if (this.mode === "plan") return blocked(`Plan mode blocks ${event.toolName}; switch the session's Tool policy to approve changes.`);
+    this.pending.add(requestAbort);
     let onAbort: (() => void) | undefined;
     try {
       await this.beforePermission?.(event.toolCallId);
-      if (signal?.aborted) return blocked("Tool execution cancelled");
+      if (signal.aborted) return blocked("Tool execution cancelled");
       const decision = await Promise.race([
         this.connection.request(CLIENT_METHODS.session_request_permission, { sessionId: this.sessionId, toolCall: {
           toolCallId: event.toolCallId, title: event.toolName, status: "pending",
@@ -103,16 +120,17 @@ export class ApprovalGate {
         }, options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }, { optionId: "reject", name: "Reject", kind: "reject_once" }] }, { cancellationSignal: signal }),
         new Promise<undefined>(resolve => {
           onAbort = () => resolve(undefined);
-          signal?.addEventListener("abort", onAbort, { once: true });
-          if (signal?.aborted) resolve(undefined);
+          signal.addEventListener("abort", onAbort, { once: true });
+          if (signal.aborted) resolve(undefined);
         }),
       ]);
-      if (!signal?.aborted && decision?.outcome.outcome === "selected" && decision.outcome.optionId === "allow") return;
-      return blocked(signal?.aborted ? "Tool execution cancelled" : "User did not approve tool execution");
+      if (!signal.aborted && decision?.outcome.outcome === "selected" && decision.outcome.optionId === "allow") return;
+      return blocked(signal.aborted ? "Tool execution cancelled" : "User did not approve tool execution");
     } catch (error) {
       return blocked(`Approval failed: ${errorDetail(error)}`);
     } finally {
-      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      this.pending.delete(requestAbort);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
     }
   }
 }

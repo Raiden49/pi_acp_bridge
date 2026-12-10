@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import { isApprovalMode, type ApprovalMode } from "./approvals.js";
+import { TIMESTAMPED_SESSION_FILE } from "./session-metadata.js";
 
 export interface SessionRecord { cwd: string; sessionFile: string; pending?: boolean; approvalMode?: ApprovalMode; nativeId?: string; deleted?: boolean }
 
@@ -47,6 +48,17 @@ export class SessionIndex {
       if (!record) return false;
       // Keep the index on failure; a missing JSONL is already deleted.
       await rm(record.sessionFile, { force: true });
+      // pi-subagents stores child session transcripts beside the parent JSONL in
+      // a sibling directory with the same timestamped stem. Only remove real
+      // directories matching Pi's session naming, never symlinks or arbitrary paths.
+      if (TIMESTAMPED_SESSION_FILE.test(basename(record.sessionFile))) {
+        const childDir = record.sessionFile.slice(0, -".jsonl".length);
+        const stats = await lstat(childDir).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return undefined;
+          throw error;
+        });
+        if (stats?.isDirectory()) await rm(childDir, { recursive: true, force: true });
+      }
       const native = nativeId ?? record.nativeId ?? id;
       // Keep a lightweight tombstone: copied JSONLs must not resurrect a deleted
       // session in later lists, including after a bridge restart.

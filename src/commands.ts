@@ -9,17 +9,37 @@ export const bridgeCommands = [
   { name: "compact", description: "压缩当前上下文；可附加摘要要求，会调用模型", acceptsArgs: true },
 ] as const;
 
-export function parseBridgeCommand(blocks: ContentBlock[]) {
+function parseSlashInput(blocks: ContentBlock[]): { name: string; args?: string } | undefined {
   // Only text blocks invoke commands; attached editor resources are context, not arguments.
   // Air/CLion append editor context after a blank line inside the same text block.
   const text = blocks.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n").trim()
     .replace(/\r?\n[ \t]*\r?\ncontext: renderer=[\s\S]*$/, "").trim();
   const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text);
-  const command = bridgeCommands.find(({ name }) => name === match?.[1]);
-  if (!command) return undefined;
-  const args = match?.[2]?.trim() || undefined;
-  if (!command.acceptsArgs && args) throw RequestError.invalidParams({}, `Usage: /${command.name}`);
-  return { name: command.name, args };
+  if (!match) return undefined;
+  return { name: match[1]!, args: match[2]?.trim() || undefined };
+}
+
+export function parseBridgeCommand(blocks: ContentBlock[]) {
+  const parsed = parseSlashInput(blocks);
+  const command = bridgeCommands.find(({ name }) => name === parsed?.name);
+  if (!command || !parsed) return undefined;
+  if (!command.acceptsArgs && parsed.args) throw RequestError.invalidParams({}, `Usage: /${command.name}`);
+  return { name: command.name, args: parsed.args };
+}
+
+export function parseExtensionCommand(blocks: ContentBlock[], session: Pick<BridgeSession, "extensionRunner">): string | undefined {
+  const parsed = parseSlashInput(blocks);
+  if (!parsed) return undefined;
+  const registered = session.extensionRunner?.getCommand?.(parsed.name)
+    ?? session.extensionRunner?.getRegisteredCommands().some(command => command.invocationName === parsed.name);
+  if (!registered) return undefined;
+  return parsed.args ? `/${parsed.name} ${parsed.args}` : `/${parsed.name}`;
+}
+
+export function normalizeSkillCommand(text: string): string {
+  // Pi parses /skill:<name> by finding the first ASCII space; preserve newlines
+  // (such as Air's appended context block) after a space delimiter.
+  return text.replace(/^(\/skill:\S+)(\r?\n)/, "$1 $2");
 }
 
 export function sessionReport(session: BridgeSession, acpId: string, cwd: string): string {

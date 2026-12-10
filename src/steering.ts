@@ -2,7 +2,7 @@ import { RequestError, type Agent, type ContentBlock } from "@agentclientprotoco
 import { decodePrompt } from "./content.js";
 import { parseBridgeCommand } from "./commands.js";
 import { sessionBusy, bridgeError, errorDetail } from "./errors.js";
-import type { SessionHost } from "./managed-session.js";
+import { currentTurn, type SessionHost } from "./managed-session.js";
 
 // Claude ACP's v1 extension contract, not an invented ACP v2 method.
 export function steeringRequest(params: Record<string, unknown>) {
@@ -34,8 +34,9 @@ export function createSteeringHandler(
     if (method !== "_session/steering") throw new RequestError(-32601, "Unsupported extension method");
     const request = steeringRequest(params);
     const entry = getSession(request.sessionId);
-    const active = entry.active;
+    const active = currentTurn(entry);
     if (!active) {
+      if (entry.session.isIdle === false) throw sessionBusy("Session is busy");
       if (request.idleBehavior === "promptRequired") return { outcome: "promptRequired", reason: "noRunningTurn" };
       parseBridgeCommand(request.prompt);
       void Promise.resolve(prompt({ sessionId: request.sessionId, prompt: request.prompt })).catch(async (error) => {

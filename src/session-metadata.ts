@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 
 // Discovery must never parse an unbounded transcript or a giant tool/image record.
 export const METADATA_WINDOW_BYTES = 64 * 1024;
+export const TIMESTAMPED_SESSION_FILE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_.+\.jsonl$/;
 export interface SessionMetadata { id: string; cwd: string; title?: string }
 
 interface DiscoveryEntry {

@@ -31,8 +31,8 @@ export function startServer({
   let lifecycle: ReturnType<typeof createSessionLifecycle>;
   const connection = new AgentSideConnection(client => {
     lifecycle = createSessionLifecycle({ ...options, client, artifactDir, trace });
-    const { host, configuration, index, methods } = lifecycle;
-    const prompt = createTurnRunner({ ...host, configuration, artifactDir, index });
+    const { host, configuration, methods } = lifecycle;
+    const prompt = createTurnRunner({ ...host, configuration });
     return guardInitialization({
       ...methods,
       async initialize(params): Promise<InitializeResponse> {

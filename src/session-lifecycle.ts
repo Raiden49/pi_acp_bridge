@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { imageLink, toolImageLinks } from "./content.js";
 import { RequestError, type AgentSideConnection, type ClientCapabilities } from "@agentclientprotocol/sdk";
-import type { Agent, McpServer, SessionUpdate, FileSystemCapabilities } from "@agentclientprotocol/sdk";
+import type { Agent, McpServer, FileSystemCapabilities } from "@agentclientprotocol/sdk";
 import { sessionConfiguration } from "./models.js";
 import { sessionBusy, bridgeError, errorDetail, sessionNotFound, SESSION_ACTIVE_WRITER } from "./errors.js";
 import { ApprovalGate, type ApprovalMode } from "./approvals.js";
@@ -20,7 +20,8 @@ import { bindExtensionUI } from "./extension-ui.js";
 import { nativeQuestions, Questions } from "./questions.js";
 
 import { createConfigCoordinator } from "./config-coordinator.js";
-import type { ManagedSession, SessionHost } from "./managed-session.js";
+import { createSessionStream } from "./session-stream.js";
+import { currentTurn, isSessionBusy, type ManagedSession, type SessionHost } from "./managed-session.js";
 
 import type { ServerOptions } from "./server.js";
 
@@ -71,24 +72,18 @@ export function createSessionLifecycle({
   async function bind(entry: ManagedSession, sessionId: string, fallbackPolicy?: ApprovalMode) {
     entry.session.bridgeApproval?.bind(sessionId, entry.session.sessionManager, fallbackPolicy);
     entry.notices = (entry.session.bridgeDiagnostics?.startupNotices ?? []).map(notice => `${errorDetail(notice)}\n`);
+    entry.stream = createSessionStream({ sessionId, entry, host, configuration, artifactDir, index });
     const elicit = elicitationForm ? nativeQuestions(client, sessionId) : undefined;
     entry.questions = new Questions(elicit && (async (...args) => {
-      const active = entry.active;
-      if (!active || active.cancelled) throw new Error("Forms require an active prompt");
-      await active.flush?.();
-      if (entry.active !== active || active.cancelled) throw new Error("Form cancelled");
+      const turn = currentTurn(entry);
+      if (!turn || turn.cancelled) throw new Error("Forms require an active turn");
+      await turn.flush();
+      if (currentTurn(entry) !== turn || turn.cancelled) throw new Error("Form cancelled");
       return elicit(...args);
     }));
     await bindExtensionUI(entry.session, (text) => {
-      if (entry.active?.notify) entry.active.notify(text);
-      else entry.notices!.push(text);
+      entry.stream?.notify(text);
     }, entry.questions);
-    entry.unsubscribeMetadata = entry.session.subscribe((event) => {
-      if (event.type !== "session_info_changed" || entry.active?.cancelled) return;
-      const update: SessionUpdate = { sessionUpdate: "session_info_update", title: event.name ?? null };
-      if (entry.active?.update) void entry.active.update(update);
-      else void client.sessionUpdate({ sessionId, update }).catch(() => {});
-    });
   }
   function dispose(entry: ManagedSession) {
     const pending = disposeSession(entry);
@@ -96,20 +91,29 @@ export function createSessionLifecycle({
     void pending.then(() => disposing.delete(pending), () => disposing.delete(pending));
     return pending;
   }
-  async function disposeSession(entry: ManagedSession) {
+  async function cancelRunningTurn(entry: ManagedSession, mode: "cancel" | "dispose") {
     entry.waitingPrompt?.abort();
-    if (entry.active) {
-      entry.active.cancelled = true;
-      entry.session.bridgeApproval?.cancelTurn();
-      entry.active.unsubscribe();
-      entry.questions?.cancel();
-      const settled = entry.active.settled;
+    const turns = [entry.active, entry.autonomous].filter((turn): turn is NonNullable<typeof turn> => Boolean(turn));
+    for (const turn of turns) turn.cancelled = true;
+    entry.session.bridgeApproval?.cancelAll();
+    entry.questions?.cancel();
+    if (!turns.length && entry.session.isIdle !== false) return;
+    const settling = turns.length ? turns.map(turn => turn.settled) : [entry.session.waitForIdle?.()].filter(Boolean);
+    if (mode === "dispose") {
       await entry.session.abort().catch(() => {});
-      // Reload cannot be interrupted; dispose its replacement runner, not the old one.
-      await settled;
+      if (entry.autonomous) entry.stream?.forceSettleAutonomous();
+      await Promise.allSettled(settling);
+    } else {
+      await entry.session.abort();
+      if (entry.autonomous || !entry.active) entry.session.clearQueue?.();
     }
+  }
+  async function disposeSession(entry: ManagedSession) {
+    entry.stream?.abortStartup();
+    // Reload cannot be interrupted; dispose its replacement runner after any active turn settles.
+    await cancelRunningTurn(entry, "dispose");
     await entry.changingConfiguration;
-    entry.unsubscribeMetadata?.();
+    entry.stream?.dispose();
     try {
       await entry.session.extensionRunner?.emit({ type: "session_shutdown", reason: "quit" });
     } finally {
@@ -180,6 +184,7 @@ export function createSessionLifecycle({
     if (closed) throw new Error("Connection closed");
     entry.configurationSignature = JSON.stringify(state);
     sessions.set(sessionId, entry);
+    entry.stream?.markReady();
     trace({ event: "session_ready", sessionId });
     return configuration;
   }
@@ -258,7 +263,7 @@ export function createSessionLifecycle({
         forking.add(record.id);
         const live = [...sessions.entries()].find(([, candidate]) => candidate.session.sessionFile === record!.sessionFile);
         if (live) {
-          if (live[1].active || live[1].waitingPrompt || live[1].changingConfiguration) throw sessionBusy("Source session is busy");
+          if (isSessionBusy(live[1])) throw sessionBusy("Source session is busy");
           lockedIds.add(live[0]);
           forking.add(live[0]);
         } else {
@@ -383,14 +388,7 @@ export function createSessionLifecycle({
       }
     }),
     async cancel({ sessionId }) {
-      const entry = getSession(sessionId);
-      entry.waitingPrompt?.abort();
-      if (entry.active) {
-        entry.active.cancelled = true;
-        entry.session.bridgeApproval?.cancelTurn();
-        entry.questions?.cancel();
-        await entry.session.abort();
-      }
+      await cancelRunningTurn(getSession(sessionId), "cancel");
     },
     async closeSession({ sessionId }) {
       if (forking.has(sessionId) || loading.has(sessionId)) throw sessionBusy("Session is busy");

@@ -41,13 +41,14 @@ export async function doctorReport(session: BridgeSession, cwd: string): Promise
       ? "已启用工作区文本编辑器读写；图片、工作区外及 Pi profile 仍使用本地文件系统"
       : "未启用 Bridge 编辑器委托；由本地/用户扩展工具处理"}。bash、grep 等仍访问磁盘；这不是只读或权限模式。`,
     `工具策略：${session.bridgeApproval?.mode ?? "未加载审批适配"}；默认 direct，approval 配置可选 ask/plan。Plan 拦截 shell 与未知工具；可信扩展不是沙箱隔离。`,
+    `子代理边界：子代理独立创建本地 Pi 会话，直接读写磁盘，不继承 IDE 编辑器委托、工具审批策略或 IDE 注入 MCP；独立部署 dist/ 时后台子代理需本机同版本 Pi 安装或 PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT。`,
     "会话分叉：仅持久化当前分支末尾；不支持指定消息位置，不回滚工作区。追加输入：_session/steering，空闲时支持 promptRequired 交回普通提示。",
     `扩展加载错误：${extensions?.errors.length ?? "未知"}`,
     ...(extensions?.errors.map(({ path, error }) => `${path}：${errorDetail(error)}`) ?? []),
     ...(session.bridgeDiagnostics?.startupNotices ?? []),
     `MCP：${commands.some(command => command.invocationName === "mcp") ? "已加载管理命令；使用 /mcp 查看连接状态、覆盖来源，/mcp reconnect <name> 重连" : "未加载 /mcp 管理命令"}。原生配置优先于 IDE 注册。`,
     `MCP 配置来源：\`${join(agentDir, "mcp.json")}\` 与受信任项目的 \`${join(cwd, ".pi/mcp.json")}\`；原生/IDE 值分别遵循 Pi 模板/ACP 字面值规则。`,
-    "删除策略：session/delete 永久删除 Pi JSONL；不会自动撤销文件修改，也不删除生成的图片。",
+    "删除策略：session/delete 永久删除 Pi JSONL（及同目录下标准命名的子代理会话目录）；不会自动撤销文件修改，也不删除生成的图片。",
     "本命令不刷新配置、不调用模型、不验证远端凭证。更新代码后需真正重启 agent；/reload 不加载新版 Bridge。",
   ].join("\n\n"), 12000) + "\n";
 }
