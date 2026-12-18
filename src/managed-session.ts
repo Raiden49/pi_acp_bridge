@@ -8,12 +8,15 @@ import type { SessionStream } from "./session-stream.js";
 export interface TurnHandle {
   cancelled: boolean;
   settling: boolean;
+  holding: boolean;
   command: boolean;
   acceptingInputs: boolean;
   inputs: Set<Promise<void>>;
   inputError?: unknown;
   flush: () => Promise<void>;
   notify: (text: string) => void;
+  cancelHold?: () => void;
+  wakeHold?: () => void;
   settled: Promise<void>;
 }
 export interface ManagedSession {

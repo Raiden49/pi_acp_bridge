@@ -7,6 +7,7 @@ import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-age
 import { ClientFileSystem } from "../src/client-filesystem.js";
 import { decodePrompt } from "../src/content.js";
 import { replayHistory } from "../src/history.js";
+import { sessionConfiguration } from "../src/models.js";
 import { isLiveConfiguration, setLegacyMode, setSessionOption } from "../src/session-options.js";
 import { formatStartupDiagnostics, type BridgeSession } from "../src/sessions.js";
 
@@ -110,4 +111,18 @@ test("editor filesystem streams non-delegated local reads without invoking the e
   assert.equal(editorCalled, false);
   assert.equal(result.content[0].type, "text");
   assert.match(result.content[0].text, /line2/);
+});
+
+test("thinking configuration picks a valid available level when off is unsupported", async () => {
+  const model = { provider: "openai", id: "gpt-6.3-astra", name: "GPT-6.3 Astra", reasoning: true };
+  const config = await sessionConfiguration({
+    model: model as BridgeSession["model"],
+    thinkingLevel: "off",
+    getAvailableThinkingLevels: () => ["low", "medium", "high", "xhigh"],
+    modelRuntime: { getAvailableSnapshot: () => [model] } as unknown as BridgeSession["modelRuntime"],
+  });
+  const thinking = config.configOptions.find(option => option.id === "thinking");
+  assert.ok(thinking && thinking.type === "select");
+  assert.equal(thinking.currentValue, "low");
+  assert.deepEqual(thinking.options.map(option => "value" in option ? option.value : ""), ["low", "medium", "high", "xhigh"]);
 });

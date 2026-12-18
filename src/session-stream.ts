@@ -2,12 +2,21 @@ import type { SessionUpdate, StopReason } from "@agentclientprotocol/sdk";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { imageLink, toolImageLinks } from "./content.js";
 import { errorDetail } from "./errors.js";
-import { customMessageUpdates, SUBAGENT_SLASH_RESULT } from "./history.js";
+import { customMessageUpdates, SUBAGENT_SLASH_RESULT, subagentSlashRequestId } from "./history.js";
 import { ImageLinkStream } from "./image-links.js";
+import { hasLiveSessionWork } from "./session-liveness.js";
 import { createToolUpdates } from "./tool-updates.js";
 import type { ConfigCoordinator } from "./config-coordinator.js";
 import { currentTurn, type ManagedSession, type SessionHost, type TurnHandle } from "./managed-session.js";
 import type { SessionIndex } from "./session-index.js";
+
+const SUBAGENT_ASYNC_STARTED_EVENT = "subagent:async-started";
+const SUBAGENT_ASYNC_COMPLETE_EVENT = "subagent:async-complete";
+const SUBAGENT_PROCESS_TERMINAL_EVENT = "subagent:process-terminal";
+const SUBAGENT_JOBS_CHANGED_EVENT = "subagent:jobs-changed";
+const SUBAGENT_SLASH_RESPONSE_EVENT = "subagent:slash:response";
+const SUBAGENT_SLASH_CANCEL_EVENT = "subagent:slash:cancel";
+const BACKGROUND_POLL_MS = 250;
 
 export interface PromptTurnState {
   failed: boolean;
@@ -21,6 +30,7 @@ export interface PromptTurnScope {
   state: PromptTurnState;
   enqueue(task: () => Promise<void>, settleTool?: boolean): Promise<void>;
   enqueueText(text: string, sessionUpdate?: "agent_message_chunk" | "agent_thought_chunk"): Promise<void>;
+  waitForBackgroundWork(options: { extensionCommand: boolean }): Promise<void>;
   flushText(): Promise<void>;
   finish(): Promise<void>;
 }
@@ -50,6 +60,19 @@ interface InternalTurn {
   imageLinks: ImageLinkStream;
   approvalToken?: AbortController;
   promptState?: PromptTurnState;
+  background: {
+    wasLiveAtStart: boolean;
+    subagentStarted: boolean;
+    pendingSlashRequests: Set<string>;
+    sawAgentSettled: boolean;
+    inFollowupRun: boolean;
+  };
+  paragraph: {
+    emitted: boolean;
+    tailNewlines: number;
+    pendingBreak: boolean;
+  };
+  cancelWait?: () => void;
   resolveSettled: () => void;
 }
 
@@ -84,7 +107,10 @@ export function createSessionStream({
       if (!ready) await readyPromise;
       if (canDeliver() && (!turn?.handle.cancelled || settleTool)) await task();
     }).catch(() => {
-      if (turn?.promptState) turn.promptState.deliveryFailed = true;
+      if (turn?.promptState) {
+        turn.promptState.deliveryFailed = true;
+        turn.handle.wakeHold?.();
+      }
     });
     return updates;
   }
@@ -109,7 +135,20 @@ export function createSessionStream({
     sessionUpdate: "agent_message_chunk" | "agent_thought_chunk" = "agent_message_chunk",
     turn?: InternalTurn,
   ) {
-    return text ? enqueueUpdate({ sessionUpdate, content: { type: "text", text } }, turn) : updates;
+    if (!text) return updates;
+    if (sessionUpdate === "agent_message_chunk" && turn) {
+      if (turn.paragraph.pendingBreak) {
+        turn.paragraph.pendingBreak = false;
+        const leading = text.startsWith("\n\n") ? 2 : text.startsWith("\n") ? 1 : 0;
+        const gap = Math.max(0, 2 - turn.paragraph.tailNewlines - leading);
+        if (gap > 0) text = "\n".repeat(gap) + text;
+      }
+      turn.paragraph.emitted = true;
+      if (text.endsWith("\n\n")) turn.paragraph.tailNewlines = 2;
+      else if (text.endsWith("\n")) turn.paragraph.tailNewlines = text === "\n" ? Math.min(2, turn.paragraph.tailNewlines + 1) : 1;
+      else turn.paragraph.tailNewlines = 0;
+    }
+    return enqueueUpdate({ sessionUpdate, content: { type: "text", text } }, turn);
   }
 
   async function refreshUsage(estimatedTokens?: number) {
@@ -156,16 +195,38 @@ export function createSessionStream({
       ownedTools: new Set(),
       imageLinks: new ImageLinkStream(entry.cwd),
       promptState,
+      background: {
+        wasLiveAtStart: hasLiveSessionWork(entry.session),
+        subagentStarted: false,
+        pendingSlashRequests: new Set(),
+        sawAgentSettled: false,
+        inFollowupRun: false,
+      },
+      paragraph: {
+        emitted: false,
+        tailNewlines: 0,
+        pendingBreak: false,
+      },
       resolveSettled,
       handle: {
         cancelled: false,
         settling: false,
+        holding: false,
         command,
         acceptingInputs: true,
         inputs: new Set(),
         settled,
         flush,
         notify: (text) => { void enqueueText(text, "agent_message_chunk", internal); },
+        cancelHold: () => {
+          if (entry.session.bridgeEventBus && internal.background.pendingSlashRequests.size > 0) {
+            for (const requestId of [...internal.background.pendingSlashRequests]) {
+              entry.session.bridgeEventBus.emit(SUBAGENT_SLASH_CANCEL_EVENT, { requestId });
+            }
+            internal.background.pendingSlashRequests.clear();
+          }
+          internal.cancelWait?.();
+        },
       },
     };
     internal.approvalToken = entry.session.bridgeApproval?.beginTurn();
@@ -177,6 +238,66 @@ export function createSessionStream({
     return internal;
   }
 
+  async function waitForBackgroundWork(turn: InternalTurn, { extensionCommand }: { extensionCommand: boolean }) {
+    const state = turn.promptState;
+    let cancelled = false;
+    const holdStopped = () => cancelled || turn.handle.cancelled || Boolean(state?.deliveryFailed) || !canDeliver();
+    if (!state || turn.handle.command || state.failed || holdStopped()) return;
+
+    const { background } = turn;
+    const launchedAsync = (live: boolean) => !extensionCommand && (background.subagentStarted || (!background.wasLiveAtStart && live));
+    const initialLive = hasLiveSessionWork(entry.session);
+    let holdingAsync = launchedAsync(initialLive);
+    const stillPending = () => {
+      if (turn.handle.inputs.size > 0 || entry.session.isIdle === false) return true;
+      if (background.pendingSlashRequests.size > 0) return true;
+      if (!extensionCommand) {
+        const live = hasLiveSessionWork(entry.session);
+        if (launchedAsync(live)) holdingAsync = true;
+        if (holdingAsync && live) return true;
+      }
+      return false;
+    };
+    if (!stillPending()) return;
+
+    let wake: (() => void) | undefined;
+    const signalWake = () => {
+      const resolve = wake;
+      wake = undefined;
+      resolve?.();
+    };
+    const cancelWait = () => {
+      cancelled = true;
+      signalWake();
+    };
+
+    // ACP v1 clients stop rendering session/update once session/prompt settles.
+    // Hold this prompt turn open while background subagents launched here remain
+    // live so completion wake-up turns, tool calls, and approvals stay in-turn.
+    turn.handle.holding = true;
+    turn.handle.wakeHold = signalWake;
+    turn.cancelWait = cancelWait;
+    trace({ event: "prompt_holding_background", sessionId });
+    const timer = setInterval(signalWake, BACKGROUND_POLL_MS);
+    timer.unref?.();
+    try {
+      for (;;) {
+        if (holdStopped()) return;
+        if (!stillPending()) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          if (holdStopped() || !stillPending()) return;
+        }
+        await new Promise<void>(resolve => { wake = resolve; });
+      }
+    } finally {
+      clearInterval(timer);
+      turn.handle.holding = false;
+      if (turn.handle.wakeHold === signalWake) turn.handle.wakeHold = undefined;
+      if (turn.cancelWait === cancelWait) turn.cancelWait = undefined;
+      trace({ event: "prompt_hold_released", sessionId, cancelled: cancelled || turn.handle.cancelled });
+    }
+  }
+
   async function settleTurn(turn: InternalTurn) {
     if (turn.handle.settling) return;
     // Detach live reception before awaiting teardown so a back-to-back
@@ -184,6 +305,7 @@ export function createSessionStream({
     // approval token active until steered inputs drain, then release it in finally.
     turn.handle.settling = true;
     turn.handle.acceptingInputs = false;
+    turn.handle.cancelHold?.();
     if (receivingTurn === turn) receivingTurn = undefined;
     entry.session.bridgeApproval?.cancelTurn(turn.approvalToken);
     try {
@@ -220,6 +342,32 @@ export function createSessionStream({
     }
   }
 
+  const eventBusCleanups: Array<() => void> = [];
+  const bus = entry.session.bridgeEventBus;
+  if (bus) {
+    eventBusCleanups.push(
+      bus.on(SUBAGENT_ASYNC_STARTED_EVENT, () => {
+        if (receivingTurn?.kind === "prompt" && !receivingTurn.handle.cancelled) {
+          receivingTurn.background.subagentStarted = true;
+          receivingTurn.handle.wakeHold?.();
+        }
+      }),
+      bus.on(SUBAGENT_ASYNC_COMPLETE_EVENT, () => { receivingTurn?.handle.wakeHold?.(); }),
+      bus.on(SUBAGENT_PROCESS_TERMINAL_EVENT, () => { receivingTurn?.handle.wakeHold?.(); }),
+      bus.on(SUBAGENT_JOBS_CHANGED_EVENT, () => { receivingTurn?.handle.wakeHold?.(); }),
+      bus.on(SUBAGENT_SLASH_RESPONSE_EVENT, (payload) => {
+        const requestId = (payload as { requestId?: unknown } | undefined)?.requestId;
+        const target = receivingTurn;
+        if (typeof requestId !== "string" || target?.kind !== "prompt" || !target.background.pendingSlashRequests.has(requestId)) return;
+        // Let the synchronous final subagent-slash-result message_end run first;
+        // if pi-subagents exits early on abort/stale context, release the hold here.
+        setImmediate(() => {
+          if (target.background.pendingSlashRequests.delete(requestId)) target.handle.wakeHold?.();
+        });
+      }),
+    );
+  }
+
   const unsubscribe = entry.session.subscribe((event: AgentSessionEvent) => {
     if (disposed) return;
     if (event.type === "session_info_changed") {
@@ -233,6 +381,10 @@ export function createSessionStream({
     }
     if (!receivingTurn && event.type === "agent_start") {
       startTurn("autonomous", false);
+    } else if (receivingTurn?.kind === "prompt" && event.type === "agent_start" && (receivingTurn.background.sawAgentSettled || receivingTurn.handle.holding) && !receivingTurn.handle.cancelled) {
+      receivingTurn.background.inFollowupRun = true;
+      if (receivingTurn.paragraph.emitted) receivingTurn.paragraph.pendingBreak = true;
+      receivingTurn.handle.wakeHold?.();
     }
     const turn = receivingTurn;
     if (turn?.handle.cancelled) {
@@ -242,6 +394,8 @@ export function createSessionStream({
         for (const update of toolUpdates(event)) void enqueueUpdate(update, toolTurn);
       }
       if (event.type === "message_end" && event.message.role === "custom" && event.message.customType === SUBAGENT_SLASH_RESULT) {
+        const requestId = subagentSlashRequestId(event.message);
+        if (requestId) turn.background.pendingSlashRequests.delete(requestId);
         for (const update of customMessageUpdates(event.message)) void enqueueUpdate(update);
       }
       if (event.type === "agent_settled" && turn.kind === "autonomous") {
@@ -281,6 +435,16 @@ export function createSessionStream({
     const toolTurn = (isOutOfTurnTool || ("toolCallId" in event && outOfTurnTools.has(event.toolCallId))) ? undefined : turn;
     for (const update of toolUpdates(event)) void enqueueUpdate(update, toolTurn);
     if (event.type === "message_end" && event.message.role === "custom") {
+      if (event.message.customType === SUBAGENT_SLASH_RESULT && turn?.kind === "prompt") {
+        const requestId = subagentSlashRequestId(event.message);
+        if (requestId) {
+          if (event.message.display) turn.background.pendingSlashRequests.add(requestId);
+          else {
+            turn.background.pendingSlashRequests.delete(requestId);
+            turn.handle.wakeHold?.();
+          }
+        }
+      }
       const customTurn = event.message.customType === SUBAGENT_SLASH_RESULT ? undefined : turn;
       for (const update of customMessageUpdates(event.message)) void enqueueUpdate(update, customTurn);
     }
@@ -290,17 +454,22 @@ export function createSessionStream({
       if (event.message.stopReason !== "error" && event.message.stopReason !== "aborted") {
         enqueue(() => refreshUsage(), { turn });
       }
-      if (turn?.promptState) {
+      if (turn?.promptState && !turn.background.inFollowupRun) {
         turn.promptState.failed = event.message.stopReason === "error";
         turn.promptState.failureDetail = turn.promptState.failed ? event.message.errorMessage : undefined;
         turn.promptState.stopReason = event.message.stopReason === "aborted" ? "cancelled"
           : event.message.stopReason === "length" ? "max_tokens" : "end_turn";
-      } else if (turn?.kind === "autonomous" && event.message.stopReason === "error") {
+      } else if ((turn?.background.inFollowupRun || turn?.kind === "autonomous") && event.message.stopReason === "error") {
         enqueueText(`\n\n后台唤醒回合执行失败：${errorDetail(event.message.errorMessage || "Model returned an error without details")}\n`, "agent_message_chunk", turn);
       }
     }
-    if (event.type === "agent_settled" && turn?.kind === "autonomous") {
-      void settleTurn(turn);
+    if (event.type === "agent_settled") {
+      if (turn?.kind === "autonomous") {
+        void settleTurn(turn);
+      } else if (turn?.kind === "prompt") {
+        turn.background.sawAgentSettled = true;
+        turn.handle.wakeHold?.();
+      }
     }
   });
 
@@ -327,6 +496,7 @@ export function createSessionStream({
         state,
         enqueue: (task, settleTool = false) => enqueue(task, { settleTool, turn }),
         enqueueText: (text, sessionUpdate = "agent_message_chunk") => enqueueText(text, sessionUpdate, turn),
+        waitForBackgroundWork: (options) => waitForBackgroundWork(turn, options),
         flushText: () => enqueueText(turn.imageLinks.finish(), "agent_message_chunk", turn),
         finish: () => settleTurn(turn),
       };
@@ -342,6 +512,8 @@ export function createSessionStream({
     dispose() {
       disposed = true;
       releaseReady();
+      receivingTurn?.handle.cancelHold?.();
+      for (const cleanup of eventBusCleanups) cleanup();
       unsubscribe();
       entry.session.bridgeApproval?.setToolHooks(undefined, undefined);
     },

@@ -20,6 +20,7 @@ import { bindExtensionUI } from "./extension-ui.js";
 import { nativeQuestions, Questions } from "./questions.js";
 
 import { createConfigCoordinator } from "./config-coordinator.js";
+import { ensureSessionLivenessRegistry } from "./session-liveness.js";
 import { createSessionStream } from "./session-stream.js";
 import { currentTurn, isSessionBusy, type ManagedSession, type SessionHost } from "./managed-session.js";
 
@@ -34,6 +35,7 @@ type LifecycleOptions = Pick<ServerOptions, "sessionIndexPath" | "sessionDir" | 
 export function createSessionLifecycle({
   client, artifactDir, sessionIndexPath, sessionDir, trace, createSession = createWorkspaceSession,
 }: LifecycleOptions) {
+  ensureSessionLivenessRegistry();
   const sessions = new Map<string, ManagedSession>();
   const loading = new Set<string>();
   const forking = new Set<string>();
@@ -94,7 +96,10 @@ export function createSessionLifecycle({
   async function cancelRunningTurn(entry: ManagedSession, mode: "cancel" | "dispose") {
     entry.waitingPrompt?.abort();
     const turns = [entry.active, entry.autonomous].filter((turn): turn is NonNullable<typeof turn> => Boolean(turn));
-    for (const turn of turns) turn.cancelled = true;
+    for (const turn of turns) {
+      turn.cancelled = true;
+      turn.cancelHold?.();
+    }
     entry.session.bridgeApproval?.cancelAll();
     entry.questions?.cancel();
     if (!turns.length && entry.session.isIdle !== false) return;

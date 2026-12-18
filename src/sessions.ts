@@ -1,10 +1,11 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { createAgentSessionServices, createAgentSessionFromServices, getAgentDir, SessionManager, SettingsManager, VERSION as piVersion, type AgentSession } from "@earendil-works/pi-coding-agent";
+import { createAgentSessionServices, createAgentSessionFromServices, createEventBus, getAgentDir, SessionManager, SettingsManager, VERSION as piVersion, type AgentSession, type EventBus } from "@earendil-works/pi-coding-agent";
 import { RequestError, type McpServer } from "@agentclientprotocol/sdk";
 import { bridgeBuiltinExtensions } from "./client-mcp.js";
 import { applyInitialModelScope } from "./models.js";
 import { bridgeCommands } from "./commands.js";
+import { ensureSessionLivenessRegistry } from "./session-liveness.js";
 import type { ClientFileSystem } from "./client-filesystem.js";
 import type { ApprovalGate } from "./approvals.js";
 
@@ -20,7 +21,7 @@ export type BridgeSession = Pick<AgentSession,
 > & Partial<Pick<AgentSession,
   "sessionFile" | "sessionManager" | "messages" | "resourceLoader" | "promptTemplates" |
   "settingsManager" | "extensionRunner" | "model" | "thinkingLevel" | "sessionName" | "modelRuntime" | "isIdle" | "waitForIdle" | "clearQueue"
->> & { bridgeDiagnostics?: BridgeDiagnostics; bridgeApproval?: ApprovalGate };
+>> & { bridgeDiagnostics?: BridgeDiagnostics; bridgeApproval?: ApprovalGate; bridgeEventBus?: EventBus };
 
 const hiddenExtensionCommands = new Set(["subagents-inspect-rpc"]);
 
@@ -99,13 +100,17 @@ export async function createWorkspaceSession(cwd: string, sessionFile?: string, 
     const fallbackRoot = await resolveSubagentsHostPackageRoot(agentDir);
     if (fallbackRoot) process.env[SUBAGENTS_PACKAGE_ROOT_ENV] = fallbackRoot;
   }
+  ensureSessionLivenessRegistry();
+  const eventBus = createEventBus();
   const settingsManager = SettingsManager.create(cwd, agentDir);
   // Match the CLI: register extension providers before resolving historical selection.
   const services = await createAgentSessionServices({ cwd, agentDir, settingsManager, resourceLoaderOptions: {
+    eventBus,
     extensionFactories: [...bridgeBuiltinExtensions(mcpServers), ...(fileSystem?.extensions() ?? []), ...(approval?.extensions() ?? [])],
   } });
   const { session, modelFallbackMessage } = await createAgentSessionFromServices({ services, sessionManager });
   const bridge: BridgeSession = session;
+  bridge.bridgeEventBus = eventBus;
   const diagnostics = formatStartupDiagnostics(services.diagnostics);
   bridge.bridgeDiagnostics = { agentDir, startupNotices: [...diagnostics, ...(modelFallbackMessage ? [modelFallbackMessage] : [])] };
   try {

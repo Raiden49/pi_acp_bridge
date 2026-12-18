@@ -4,12 +4,13 @@ import { lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CLIENT_METHODS, RequestError, type AgentSideConnection, type SessionNotification } from "@agentclientprotocol/sdk";
-import type { AgentSessionEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createEventBus, type AgentSessionEvent, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ApprovalGate } from "../src/approvals.js";
 import { normalizeSkillCommand, parseExtensionCommand } from "../src/commands.js";
 import { customMessageUpdates, replayHistory } from "../src/history.js";
 import { SessionIndex } from "../src/session-index.js";
 import { createSessionLifecycle } from "../src/session-lifecycle.js";
+import { ensureSessionLivenessRegistry } from "../src/session-liveness.js";
 import { availableCommands, resolveSubagentsHostPackageRoot, type BridgeSession } from "../src/sessions.js";
 import { createSteeringHandler } from "../src/steering.js";
 import { createTurnRunner } from "../src/turn-runner.js";
@@ -484,4 +485,226 @@ test("standalone host SDK fallback and session deletion child-dir cleanup enforc
   await index.set("s3", { cwd: root, sessionFile: customFile, nativeId: "s3" });
   await index.delete("s3");
   assert.ok((await lstat(customDir)).isDirectory());
+});
+
+test("prompt holds open for turn-launched async subagents, streams wake-up in-turn, and allows mid-hold steering", async t => {
+  await mkdir(".scratch", { recursive: true });
+  const root = await mkdtemp(resolve(".scratch/acp-subagent-hold-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const listeners = new Set<(event: AgentSessionEvent) => void>();
+  const emit = (event: AgentSessionEvent) => { for (const listener of listeners) listener(event); };
+  const eventBus = createEventBus();
+  const updates: SessionNotification[] = [];
+  let idle = true;
+  let subagentLive = false;
+  let steeredText: string | undefined;
+  const nativeId = "native-hold-1";
+  const releaseLiveness = ensureSessionLivenessRegistry().register({
+    name: "pi-subagents", sessionId: nativeId, isActive: () => subagentLive,
+  });
+  t.after(releaseLiveness);
+
+  const session = {
+    bridgeEventBus: eventBus,
+    sessionManager: { getSessionId: () => nativeId },
+    get isIdle() { return idle; },
+    subscribe(listener: (event: AgentSessionEvent) => void) { listeners.add(listener); return () => listeners.delete(listener); },
+    getContextUsage() { return undefined; },
+    async prompt(text: string, options?: { streamingBehavior?: string; preflightResult?: (result: string) => void }) {
+      if (options?.streamingBehavior === "steer") {
+        steeredText = text;
+        idle = false;
+        options.preflightResult?.("started");
+        emit({ type: "agent_start" });
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Steered ack." } } as AgentSessionEvent);
+        emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Steered ack." }], stopReason: "stop" } } as unknown as AgentSessionEvent);
+        idle = true;
+        emit({ type: "agent_settled", aborted: false } as AgentSessionEvent);
+        return;
+      }
+      idle = false;
+      emit({ type: "agent_start" });
+      subagentLive = true;
+      eventBus.emit("subagent:async-started", { id: "run-1" });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Launched subagent." } } as AgentSessionEvent);
+      emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Launched subagent." }], stopReason: "stop" } } as unknown as AgentSessionEvent);
+      idle = true;
+      emit({ type: "agent_settled", aborted: false } as AgentSessionEvent);
+    },
+    async abort() { idle = true; emit({ type: "agent_settled", aborted: true } as AgentSessionEvent); },
+    dispose() {},
+  } as unknown as BridgeSession;
+
+  const client = { async sessionUpdate(update: SessionNotification) { updates.push(update); } } as AgentSideConnection;
+  const lifecycle = createSessionLifecycle({
+    client, trace() {}, artifactDir: root, sessionIndexPath: join(root, "index.json"), sessionDir: root,
+    async createSession() { return session; },
+  });
+  t.after(() => lifecycle.shutdown());
+  const { methods, host, configuration } = lifecycle;
+  const prompt = createTurnRunner({ ...host, configuration });
+  const extMethod = createSteeringHandler(host, prompt);
+  const { sessionId } = await methods.newSession({ cwd: root, mcpServers: [] });
+
+  let settled = false;
+  const turn = prompt({ sessionId, prompt: [{ type: "text", text: "delegate task" }] }).then(result => {
+    settled = true;
+    return result;
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(settled, false, "prompt must remain open while launched async subagent is live");
+
+  // Mid-hold steering works even while Pi is idle between initial turn and wake-up.
+  assert.deepEqual(await extMethod("_session/steering", { sessionId, prompt: [{ type: "text", text: "focus on tests" }] }), { outcome: "injected" });
+  assert.equal(steeredText, "focus on tests");
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(settled, false, "prompt stays held after steering while subagent is still live");
+
+  // First wake-up turn fails; must surface notice without rejecting the user turn while another run stays live.
+  idle = false;
+  emit({ type: "agent_start" });
+  emit({ type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "rate limit" } } as unknown as AgentSessionEvent);
+  idle = true;
+  emit({ type: "agent_settled", aborted: false } as AgentSessionEvent);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(settled, false);
+
+  // Final wake-up turn completes and subagent liveness clears.
+  idle = false;
+  emit({ type: "agent_start" });
+  emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "All checks passed." } } as AgentSessionEvent);
+  emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "All checks passed." }], stopReason: "stop" } } as unknown as AgentSessionEvent);
+  subagentLive = false;
+  idle = true;
+  emit({ type: "agent_settled", aborted: false } as AgentSessionEvent);
+
+  assert.deepEqual(await turn, { stopReason: "end_turn" });
+  const fullText = updates
+    .filter(({ update }) => update.sessionUpdate === "agent_message_chunk" && update.content.type === "text")
+    .map(({ update }) => update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" ? update.content.text : "")
+    .join("");
+  assert.match(fullText, /Launched subagent\.\n\nSteered ack\./);
+  assert.match(fullText, /后台唤醒回合执行失败：rate limit/);
+  assert.match(fullText, /All checks passed\./);
+});
+
+test("held prompt cancels immediately, next unrelated prompt is not held hostage, and /run holds until final result", async t => {
+  await mkdir(".scratch", { recursive: true });
+  const root = await mkdtemp(resolve(".scratch/acp-subagent-hold-cancel-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const listeners = new Set<(event: AgentSessionEvent) => void>();
+  const emit = (event: AgentSessionEvent) => { for (const listener of listeners) listener(event); };
+  const eventBus = createEventBus();
+  const updates: SessionNotification[] = [];
+  const cancelledSlashIds: string[] = [];
+  eventBus.on("subagent:slash:cancel", payload => {
+    const id = (payload as { requestId?: unknown } | undefined)?.requestId;
+    if (typeof id === "string") cancelledSlashIds.push(id);
+  });
+
+  let subagentLive = false;
+  let idle = true;
+  const nativeId = "native-hold-cancel-1";
+  const releaseLiveness = ensureSessionLivenessRegistry().register({
+    name: "pi-subagents", sessionId: nativeId, isActive: () => subagentLive,
+  });
+  t.after(releaseLiveness);
+
+  const session = {
+    bridgeEventBus: eventBus,
+    sessionManager: { getSessionId: () => nativeId },
+    extensionRunner: {
+      getCommand: (name: string) => name === "run" || name === "subagents-status" ? { invocationName: name } : undefined,
+      getRegisteredCommands: () => [
+        { invocationName: "run", description: "run" },
+        { invocationName: "subagents-status", description: "status" },
+      ],
+      getUIContext: () => ({}),
+      async emit() {},
+    },
+    async bindExtensions() {},
+    get isIdle() { return idle; },
+    subscribe(listener: (event: AgentSessionEvent) => void) { listeners.add(listener); return () => listeners.delete(listener); },
+    getContextUsage() { return undefined; },
+    getSessionStats() {
+      return {
+        sessionId: nativeId, totalMessages: 0, userMessages: 0, assistantMessages: 0, toolResults: 0,
+        tokens: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0,
+      };
+    },
+    async prompt(text: string) {
+      if (text === "launch") {
+        subagentLive = true;
+        eventBus.emit("subagent:async-started", { id: "run-cancel" });
+        emit({ type: "agent_settled", aborted: false } as AgentSessionEvent);
+      } else if (text === "brief-busy") {
+        idle = false;
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "busy-ok" } } as AgentSessionEvent);
+        setTimeout(() => { idle = true; emit({ type: "agent_settled", aborted: false } as AgentSessionEvent); }, 10);
+      } else if (text.startsWith("/run ")) {
+        const requestId = text.includes("cancel-me") ? "slash-cancel" : text.includes("stale") ? "slash-stale" : "slash-ok";
+        emit({
+          type: "message_end",
+          message: { role: "custom", customType: "subagent-slash-result", display: true, content: "Running subagent...", details: { requestId }, timestamp: 1 },
+        } as AgentSessionEvent);
+      } else {
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: `reply:${text}` } } as AgentSessionEvent);
+        emit({ type: "agent_settled", aborted: false } as AgentSessionEvent);
+      }
+    },
+    async abort() {},
+    dispose() {},
+  } as unknown as BridgeSession;
+
+  const client = { async sessionUpdate(update: SessionNotification) { updates.push(update); } } as AgentSideConnection;
+  const lifecycle = createSessionLifecycle({
+    client, trace() {}, artifactDir: root, sessionIndexPath: join(root, "index.json"), sessionDir: root,
+    async createSession() { return session; },
+  });
+  t.after(() => lifecycle.shutdown());
+  const { methods, host, configuration } = lifecycle;
+  const prompt = createTurnRunner({ ...host, configuration });
+  const { sessionId } = await methods.newSession({ cwd: root, mcpServers: [] });
+
+  // Turn 1 launches a live async subagent, then user cancels: must resolve immediately.
+  const first = prompt({ sessionId, prompt: [{ type: "text", text: "launch" }] });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await methods.cancel({ sessionId });
+  assert.deepEqual(await first, { stopReason: "cancelled" });
+
+  // While Turn 1's subagent is still live, unrelated prompts (even briefly non-idle) and commands must not be held hostage.
+  assert.equal(subagentLive, true);
+  assert.deepEqual(await prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] }), { stopReason: "end_turn" });
+  assert.deepEqual(await prompt({ sessionId, prompt: [{ type: "text", text: "brief-busy" }] }), { stopReason: "end_turn" });
+  assert.deepEqual(await prompt({ sessionId, prompt: [{ type: "text", text: "/session" }] }), { stopReason: "end_turn" });
+  assert.deepEqual(await prompt({ sessionId, prompt: [{ type: "text", text: "/subagents-status" }] }), { stopReason: "end_turn" });
+
+  // /run holds open until its final display:false subagent-slash-result arrives,
+  // and releases on subagent:slash:response even if no final message_end is emitted.
+  subagentLive = false;
+  let slashSettled = false;
+  const slashRun = prompt({ sessionId, prompt: [{ type: "text", text: "/run reviewer check" }] }).then(result => {
+    slashSettled = true;
+    return result;
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(slashSettled, false);
+  emit({
+    type: "message_end",
+    message: { role: "custom", customType: "subagent-slash-result", display: false, content: "## Subagent result\n\nComplete", details: { requestId: "slash-ok" }, timestamp: 2 },
+  } as AgentSessionEvent);
+  assert.deepEqual(await slashRun, { stopReason: "end_turn" });
+  assert.ok(updates.some(({ update }) => update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" && update.content.text.includes("Complete")));
+
+  const slashStale = prompt({ sessionId, prompt: [{ type: "text", text: "/run reviewer stale" }] });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  eventBus.emit("subagent:slash:response", { requestId: "slash-stale" });
+  assert.deepEqual(await slashStale, { stopReason: "end_turn" });
+
+  // Cancelling a held /run releases immediately and emits subagent:slash:cancel.
+  const slashCancel = prompt({ sessionId, prompt: [{ type: "text", text: "/run reviewer cancel-me" }] });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await methods.cancel({ sessionId });
+  assert.deepEqual(await slashCancel, { stopReason: "cancelled" });
+  assert.deepEqual(cancelledSlashIds, ["slash-cancel"]);
 });

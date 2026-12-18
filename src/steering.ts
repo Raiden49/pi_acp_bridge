@@ -49,7 +49,7 @@ export function createSteeringHandler(
       });
       return { outcome: "startedNewTurn" };
     }
-    if (active.cancelled || !active.acceptingInputs || entry.session.isIdle === true) throw sessionBusy("Session is cancelling, running a command, or settling");
+    if (active.cancelled || !active.acceptingInputs || active.command || (!active.holding && entry.session.isIdle === true)) throw sessionBusy("Session is cancelling, running a command, or settling");
     if (parseBridgeCommand(request.prompt)) throw RequestError.invalidParams("Bridge commands cannot be injected into a running turn");
     const { text, images } = request.decode();
     // Pi RPC uses this public prompt/preflight hook, including the race where
@@ -69,7 +69,10 @@ export function createSteeringHandler(
       })).catch((error) => {
         if (accepted) active.inputError = error;
         reject(bridgeError("Unable to steer Pi session", error));
-      }).finally(() => { active.inputs.delete(operation); });
+      }).finally(() => {
+        active.inputs.delete(operation);
+        active.wakeHold?.();
+      });
       active.inputs.add(operation);
     });
   };

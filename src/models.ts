@@ -82,10 +82,13 @@ export async function sessionConfiguration(session: ConfigurationSession): Promi
     // Keep labels distinct from wire IDs: Air rejects model names equal to their values.
     options: choices,
   }];
-  if (session.model?.reasoning) {
+  const thinkingLevels = session.model?.reasoning ? session.getAvailableThinkingLevels() : [];
+  if (thinkingLevels.length) {
+    const currentThinking = session.thinkingLevel && thinkingLevels.includes(session.thinkingLevel)
+      ? session.thinkingLevel : thinkingLevels[0];
     options.push({ id: "thinking", name: "Thinking", category: "thought_level", type: "select",
-      currentValue: session.thinkingLevel ?? "off",
-      options: session.getAvailableThinkingLevels().map(value => ({ value, name: value })),
+      currentValue: currentThinking,
+      options: thinkingLevels.map(value => ({ value, name: value })),
     });
   }
   if (approval) options.push(approval);

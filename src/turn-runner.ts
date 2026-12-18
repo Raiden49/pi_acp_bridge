@@ -81,6 +81,10 @@ export function createTurnRunner({
         await entry.session.prompt(text);
       }
       while (active.inputs.size) await Promise.all([...active.inputs]);
+      if (!active.cancelled && !active.inputError && !state.failed && !state.deliveryFailed) {
+        await turn.waitForBackgroundWork({ extensionCommand: Boolean(extensionCommand) });
+      }
+      while (active.inputs.size) await Promise.all([...active.inputs]);
       active.acceptingInputs = false;
       if (active.inputError) throw active.inputError;
       await turn.flushText();

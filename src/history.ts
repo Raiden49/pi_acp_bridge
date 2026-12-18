@@ -5,7 +5,7 @@ import { displayContent } from "./content.js";
 
 export const SUBAGENT_SLASH_RESULT = "subagent-slash-result";
 
-function subagentSlashRequestId(message: Pick<CustomMessageEntry, "customType" | "details">): string | undefined {
+export function subagentSlashRequestId(message: Pick<CustomMessageEntry, "customType" | "details">): string | undefined {
   if (message.customType !== SUBAGENT_SLASH_RESULT) return undefined;
   const id = (message.details as { requestId?: unknown } | undefined)?.requestId;
   return typeof id === "string" && id ? id : undefined;
